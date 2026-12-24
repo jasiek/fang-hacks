@@ -21,6 +21,7 @@
 #define QMAX 90
 #define QBYTES (700 * 1024)
 #define INBUF 6144
+#define OUTMAX (64 * 1024) /* unread replies: take no more requests from this client */
 #define MTU 1400          /* RTP payload */
 #define BATCH 14          /* RTP packets per writev */
 #define UDP_PORT 6970     /* RTP; RTCP is the next one */
@@ -550,8 +551,9 @@ static int conn_read(struct conn *c) { /* -1: gone */
       if (!e) { if (c->nin >= INBUF || strlen(c->in) < (size_t)c->nin) return -1; break; }
       e[2] = 0; /* header() must not look into the body */
       int body = header(c->in, "Content-Length", v, sizeof v) ? atoi(v) : 0;
+      if (body < 0 || body > INBUF) return -1; /* before adding: the sum of a huge one would wrap around */
       used = e + 4 - c->in + body;
-      if (body < 0 || used > INBUF) return -1;
+      if (used > INBUF) return -1;
       if (c->nin < used) { e[2] = '\r'; break; }
       char save = c->in[used]; c->in[used] = 0;
       if (c->rtsp) rtsp_request(c, c->in); else http_request(c, c->in, e + 4);
@@ -667,7 +669,7 @@ void net_run(void) {
     p[2] = (struct pollfd){ rtsp_fd, POLLIN, 0 };
     p[3] = (struct pollfd){ rtp_fd, POLLIN | (udp_blocked ? POLLOUT : 0), 0 };
     p[4] = (struct pollfd){ rtcp_fd, POLLIN, 0 };
-    for (int i = 0; i < MAXCONN; i++) if (conns[i]) { who[n - 5] = i; p[n++] = (struct pollfd){ conns[i]->fd, POLLIN | (conns[i]->blocked ? POLLOUT : 0), 0 }; }
+    for (int i = 0; i < MAXCONN; i++) if (conns[i]) { who[n - 5] = i; p[n++] = (struct pollfd){ conns[i]->fd, (conns[i]->out.len < OUTMAX ? POLLIN : 0) | (conns[i]->blocked ? POLLOUT : 0), 0 }; }
     if (poll(p, n, 500) < 0 && errno != EINTR) fatal("poll: %s", strerror(errno));
     u64 now = now_ms();
     *net_beat = now;

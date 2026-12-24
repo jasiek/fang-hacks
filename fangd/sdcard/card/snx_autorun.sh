@@ -59,7 +59,7 @@ stop_stock() {
 boot() {
   : > "$F/boot.log"
   log "starting"
-  status "Starting. If this text is still here after 2 minutes, see INSTALL.txt."
+  status "Starting. If this text is still here after 3 minutes, see INSTALL.txt."
   wifi_txt; bad=$?
   stop_stock
   leds_init

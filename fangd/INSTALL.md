@@ -23,7 +23,7 @@ Runs from a microSD card. Needs no Xiaomi app or account, and writes nothing to 
    PASSWORD=your password
    ```
 4. **Eject the card**, put it in the camera while the camera is unplugged, and plug the camera in.
-5. **Wait for the light.** It takes 1 to 2 minutes.
+5. **Wait for the light.** It takes 1 to 3 minutes.
 
    | Light | Meaning |
    |---|---|
