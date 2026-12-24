@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes dist/ from build/fangd: a zip to copy onto a FAT32 card and an image to flash. Runs in the build container.
 set -eu
-V=$(sed -n 's/^#define VERSION "\(.*\)"/\1/p' src/fangd.h)
+V=$(sed -n 's/^#define VERSION  *"\(.*\)"/\1/p' src/fangd.h)
 [ -n "$V" ] || { echo "no VERSION in src/fangd.h"; exit 1; }
 N=xiaofang-fangd-$V
 W=$(mktemp -d); C=$W/card

@@ -1,4 +1,5 @@
-/* Image controls in /proc/isp, the day/night switch and the status light. */
+/* Everything around the picture that is not video: the settings of the image signal processor (ISP)
+   in /proc/isp, night vision, the status light, and the clock drawn on the picture. */
 #include "fangd.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -10,129 +11,234 @@
 #include <time.h>
 #include <unistd.h>
 
-static int night = -1, votes;
-
-static void proc_int(const char *path, int v) {
-  char s[16]; snprintf(s, sizeof s, "%d", v);
-  if (write_file(path, s)) logf_("isp: cannot write %s", path);
+static void write_number(const char *path, int value) {
+  char text[16];
+  snprintf(text, sizeof text, "%d", value);
+  if (write_file(path, text))
+    log_msg("isp: cannot write %s", path);
 }
 
-/* Pins on the audio codec: one command byte after a zero byte; reading returns all pins as a bitmask. */
-enum { AUD_IR_LED = 0, AUD_UNUSED = 1, AUD_LIGHT = 2 };
-static void aud_gpio(int pin, int output, int value) {
+/* ---- pins ---- */
+
+/* Three pins hang on the audio chip. */
+enum { PIN_IR_LEDS = 0, PIN_UNUSED = 1, PIN_LIGHT_SENSOR = 2 };
+
+enum { INPUT = 0, OUTPUT = 1 };
+
+static void audio_pin_set(int pin, int direction, int value) {
   int fd = open("/dev/snx_aud_gpio", O_RDWR | O_CLOEXEC);
-  if (fd < 0) return;
-  u8 cmd[2] = { 0, pin | output << 4 | (output && value) << 5 };
-  if (write(fd, cmd, 1) < 0) logf_("isp: audio gpio write failed"); /* length 1, as the vendor tool: the driver takes two bytes */
+  if (fd < 0)
+    return;
+  u8 command[2] = { 0, pin | direction << 4 | value << 5 };
+  /* length 1, as the vendor's tool does it: the driver takes two bytes all the same */
+  if (write(fd, command, 1) < 0)
+    log_msg("isp: audio gpio write failed");
   close(fd);
 }
-static int light_sensor(void) { /* 1 bright, 0 dark, -1 unknown */
+
+/* 1 bright, 0 dark, -1 unknown */
+static int read_light_sensor(void) {
   int fd = open("/dev/snx_aud_gpio", O_RDWR | O_CLOEXEC);
-  if (fd < 0) return -1;
-  u8 v = 0; int r = read(fd, &v, 1);
+  if (fd < 0)
+    return -1;
+  u8 pins = 0; /* one bit per pin */
+  int got = read(fd, &pins, 1);
   close(fd);
-  return r < 0 ? -1 : v >> AUD_LIGHT & 1;
+  return got < 0 ? -1 : pins >> PIN_LIGHT_SENSOR & 1;
 }
-static void ircut(int value) {
+
+/* The filter in front of the sensor keeps infrared light out, for natural colors by day. */
+static void set_ir_filter(int in_front) {
   int fd = open("/dev/sfgpio", O_RDWR | O_CLOEXEC);
-  if (fd < 0) return;
-  int arg[3] = { 2, 1, value }; /* pin, output, level */
-  if (ioctl(fd, 1, arg)) logf_("isp: IR filter ioctl failed");
+  if (fd < 0)
+    return;
+  int pin_direction_value[3] = { 2, OUTPUT, in_front };
+  if (ioctl(fd, 1, pin_direction_value))
+    log_msg("isp: IR filter ioctl failed");
   close(fd);
 }
 
-static void go(int to_night) { /* same order as the stock fang-hacks script */
-  if (to_night) {
-    proc_int("/proc/isp/filter/saturation", 0);
-    aud_gpio(AUD_IR_LED, 1, 1);
-    ircut(0);
+/* ---- night vision ---- */
+
+#define READINGS_TO_SWITCH 4 /* one per second, so a passing shadow changes nothing */
+
+static int is_night = -1; /* -1 until known */
+static int readings_against;
+
+int isp_is_night(void) {
+  return is_night == 1;
+}
+
+static void switch_to(int night) { /* the same order as the original fang-hacks script */
+  if (night) {
+    write_number("/proc/isp/filter/saturation", 0); /* infrared has no color */
+    audio_pin_set(PIN_IR_LEDS, OUTPUT, 1);
+    set_ir_filter(0);
   } else {
-    ircut(1);
-    aud_gpio(AUD_IR_LED, 1, 0);
-    proc_int("/proc/isp/filter/saturation", cfg.saturation);
+    set_ir_filter(1);
+    audio_pin_set(PIN_IR_LEDS, OUTPUT, 0);
+    write_number("/proc/isp/filter/saturation", cfg.saturation);
   }
-  if (night != to_night) logf_("switching to %s mode", to_night ? "night" : "day");
-  night = to_night; votes = 0;
-}
-int isp_is_night(void) { return night == 1; }
-
-void isp_tick(void) {
-  int want = cfg.night == NIGHT_ON ? 1 : cfg.night == NIGHT_DAY ? 0 : -1;
-  if (want < 0) {
-    int l = light_sensor();
-    if (l < 0) return;
-    want = !l;
-    if (night >= 0 && want != night && ++votes < 4) return; /* a passing shadow does not flip it */
-    if (want == night) votes = 0;
-  }
-  if (want != night) go(want);
+  log_msg("switching to %s mode", night ? "night" : "day");
+  is_night = night;
+  readings_against = 0;
 }
 
-void tz_init(void) {
-  setenv("TZ", cfg.tz[0] ? cfg.tz : "UTC0", 1);
+void isp_every_second(void) {
+  if (cfg.night != NIGHT_AUTO) {
+    int night = cfg.night == NIGHT_ON;
+    if (night != is_night)
+      switch_to(night);
+    return;
+  }
+
+  int bright = read_light_sensor();
+  if (bright < 0)
+    return;
+  int night = !bright;
+  if (night == is_night) {
+    readings_against = 0;
+    return;
+  }
+  int first_reading = is_night < 0;
+  if (first_reading || ++readings_against >= READINGS_TO_SWITCH)
+    switch_to(night);
+}
+
+/* ---- time zone ---- */
+
+void timezone_init(void) {
+  setenv("TZ", cfg.timezone[0] ? cfg.timezone : "UTC0", 1);
   tzset();
 }
-/* The chip draws the time from the kernel clock and the kernel's own time zone. musl's settimeofday() drops the
-   zone, hence the bare system call. Its time argument must not be null: then the first call shifts the clock. */
-void tz_apply(void) {
-  time_t t = time(0);
-  struct tm tm; localtime_r(&t, &tm);
-  struct timezone z = { .tz_minuteswest = (int)(-tm.tm_gmtoff / 60) };
-  static int last = 1 << 20;
-  if (z.tz_minuteswest == last) return;
-  struct timeval tv; gettimeofday(&tv, 0);
-  if (!syscall(SYS_settimeofday, &tv, &z)) last = z.tz_minuteswest;
+
+/* The chip draws the time from the kernel's clock and the kernel's own time zone. musl's
+   settimeofday() ignores the zone, hence the bare system call. It must be given a time too, or its
+   first use shifts the clock. */
+void timezone_apply(void) {
+  static int applied, applied_minutes;
+  time_t now = time(0);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  int minutes_west = (int)(-tm.tm_gmtoff / 60);
+  if (applied && minutes_west == applied_minutes)
+    return;
+  struct timezone zone = { .tz_minuteswest = minutes_west };
+  struct timeval time;
+  gettimeofday(&time, 0);
+  if (syscall(SYS_settimeofday, &time, &zone) == 0) {
+    applied = 1;
+    applied_minutes = minutes_west;
+  }
 }
 
-/* The chip draws date and time itself, given a bitmap for each character of the template: up to 32 of 16x32
-   pixels, leftmost pixel in bit 0. Built from a 5x7 font, each dot 3x4 pixels. The chip only writes dates with
-   '/', so that glyph is drawn as a dash: 2026-12-24. */
-static void clock_overlay(int on) {
-  static const char tmpl[] = " 0123456789:/.";
-  static const u8 dots[14][7] = { /* leftmost dot in bit 4 */
-    { 0 }, { 14, 17, 19, 21, 25, 17, 14 }, { 4, 12, 4, 4, 4, 4, 14 }, { 14, 17, 1, 2, 4, 8, 31 }, { 31, 2, 4, 2, 1, 17, 14 },
-    { 2, 6, 10, 18, 31, 2, 2 }, { 31, 16, 30, 1, 1, 17, 14 }, { 6, 8, 16, 30, 17, 17, 14 }, { 31, 1, 2, 4, 8, 8, 8 },
-    { 14, 17, 17, 14, 17, 17, 14 }, { 14, 17, 17, 15, 1, 2, 12 }, { 0, 4, 4, 0, 4, 4, 0 }, { 0, 0, 0, 31, 0, 0, 0 }, { 0, 0, 0, 0, 0, 4, 4 } };
-  static int drawn;
-  char p[64];
-  if (!on && !drawn) return;
-  u8 font[2048] = { 0 };
-  for (int g = 0; g < 14; g++)
-    for (int y = 0; y < 28; y++)
-      for (int x = 0; x < 15; x++)
-        if (dots[g][y / 4] >> (4 - x / 3) & 1) font[g * 64 + (y + 2) * 2 + x / 8] |= 1 << (x & 7);
-  for (int i = 0; i < 2; i++) {
-#define OSD(name) (snprintf(p, sizeof p, "/proc/isp/osd/%d/" name, i), p)
-    if (on) {
-      write_file(OSD("template"), tmpl);
-      int fd = open(OSD("font"), O_WRONLY | O_CLOEXEC);
-      if (fd < 0 || write(fd, font, sizeof font) != sizeof font) logf_("isp: clock font not accepted");
-      if (fd >= 0) close(fd);
-      write_file(OSD("edg-color"), "0x0"); write_file(OSD("edg-transparent"), "0xff");
-      write_file(OSD("bgd-color"), "0x0"); write_file(OSD("bgd-transparent"), "0x80");
-      write_file(OSD("size"), "3");
+/* ---- clock on the picture ---- */
+
+/* The chip draws date and time itself. It wants a bitmap for each character it may need:
+   up to 32 of 16x32 pixels, 1 bit per pixel, the leftmost one in bit 0. They are made here
+   by enlarging a 5x7 font. The chip only writes dates with '/', so that character is drawn
+   as a dash: 2026-12-24. */
+#define GLYPH_COUNT 14
+#define GLYPH_BYTES 64 /* 32 rows of 2 bytes */
+#define FONT_BYTES  (32 * GLYPH_BYTES)
+#define DOT_WIDTH   3 /* pixels per dot of the 5x7 font */
+#define DOT_HEIGHT  4
+
+static const char glyph_order[] = " 0123456789:/.";
+
+/* clang-format off */
+static const u8 small_font[GLYPH_COUNT][7] = {
+  /* space */ { 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000 },
+  /* 0 */     { 0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110 },
+  /* 1 */     { 0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110 },
+  /* 2 */     { 0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111 },
+  /* 3 */     { 0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110 },
+  /* 4 */     { 0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010 },
+  /* 5 */     { 0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110 },
+  /* 6 */     { 0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110 },
+  /* 7 */     { 0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000 },
+  /* 8 */     { 0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110 },
+  /* 9 */     { 0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100 },
+  /* : */     { 0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000 },
+  /* / */     { 0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000 },
+  /* . */     { 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100 },
+};
+
+/* clang-format on */
+
+static void make_font(u8 font[FONT_BYTES]) {
+  memset(font, 0, FONT_BYTES);
+  for (int glyph = 0; glyph < GLYPH_COUNT; glyph++) {
+    u8 *bitmap = font + glyph * GLYPH_BYTES + 2 * 2; /* two empty rows at the top */
+    for (int y = 0; y < 7 * DOT_HEIGHT; y++) {
+      for (int x = 0; x < 5 * DOT_WIDTH; x++) {
+        int dot = small_font[glyph][y / DOT_HEIGHT] >> (4 - x / DOT_WIDTH) & 1;
+        if (dot)
+          bitmap[y * 2 + x / 8] |= 1 << (x % 8);
+      }
     }
-    proc_int(OSD("timestamp"), on);
-    proc_int(OSD("enable"), on);
-#undef OSD
   }
-  drawn = on;
+}
+
+static const char *overlay_path(int stream, const char *name) {
+  static char path[64];
+  snprintf(path, sizeof path, "/proc/isp/osd/%d/%s", stream, name);
+  return path;
+}
+
+static void write_font(int stream, const u8 font[FONT_BYTES]) {
+  int fd = open(overlay_path(stream, "font"), O_WRONLY | O_CLOEXEC);
+  if (fd < 0 || write(fd, font, FONT_BYTES) != FONT_BYTES)
+    log_msg("isp: clock font not accepted");
+  if (fd >= 0)
+    close(fd);
+}
+
+static void apply_clock(int on) {
+  static int is_on;
+  if (!on && !is_on)
+    return;
+  u8 font[FONT_BYTES];
+  make_font(font);
+  for (int stream = 0; stream < NUM_VIDEO_STREAMS; stream++) {
+    if (on) {
+      write_file(overlay_path(stream, "template"), glyph_order);
+      write_font(stream, font);
+      /* white digits, black edge, half-transparent black behind them */
+      write_file(overlay_path(stream, "edg-color"), "0x0");
+      write_file(overlay_path(stream, "edg-transparent"), "0xff");
+      write_file(overlay_path(stream, "bgd-color"), "0x0");
+      write_file(overlay_path(stream, "bgd-transparent"), "0x80");
+      write_file(overlay_path(stream, "size"), "3");
+    }
+    write_number(overlay_path(stream, "timestamp"), on);
+    write_number(overlay_path(stream, "enable"), on);
+  }
+  is_on = on;
+}
+
+/* ---- all of it ---- */
+
+static void apply_lights(void) {
+  write_file("/sys/class/gpio/gpio3/value", "0"); /* orange: the stock app leaves it on */
+  write_file("/sys/class/gpio/gpio4/value", cfg.status_led ? "0" : "1"); /* blue: 0 is on */
 }
 
 void isp_apply(void) {
-  proc_int("/proc/isp/filter/brightness", cfg.brightness);
-  proc_int("/proc/isp/filter/contrast", cfg.contrast);
-  proc_int("/proc/isp/filter/sharpness", cfg.sharpness);
-  if (night != 1) proc_int("/proc/isp/filter/saturation", cfg.saturation);
-  proc_int("/proc/isp/mirror-flip/mode", cfg.flip | cfg.mirror << 1);
-  proc_int("/proc/isp/ae/light-freqency-hz", cfg.hz ? 60 : 50);
-  clock_overlay(cfg.osd);
-  write_file("/sys/class/gpio/gpio3/value", "0");                /* orange: left on by the stock app */
-  write_file("/sys/class/gpio/gpio4/value", cfg.led ? "0" : "1"); /* blue, active low */
-  tz_apply();
+  write_number("/proc/isp/filter/brightness", cfg.brightness);
+  write_number("/proc/isp/filter/contrast", cfg.contrast);
+  write_number("/proc/isp/filter/sharpness", cfg.sharpness);
+  if (!isp_is_night())
+    write_number("/proc/isp/filter/saturation", cfg.saturation);
+  write_number("/proc/isp/mirror-flip/mode", cfg.flip | cfg.mirror << 1);
+  write_number("/proc/isp/ae/light-freqency-hz", cfg.mains_60hz ? 60 : 50); /* sic */
+  apply_clock(cfg.clock);
+  apply_lights();
+  timezone_apply();
 }
+
 void isp_init(void) {
-  aud_gpio(AUD_UNUSED, 1, 0);
-  aud_gpio(AUD_LIGHT, 0, 0);
+  audio_pin_set(PIN_UNUSED, OUTPUT, 0);
+  audio_pin_set(PIN_LIGHT_SENSOR, INPUT, 0);
   isp_apply();
 }

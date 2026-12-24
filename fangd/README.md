@@ -42,9 +42,15 @@ the card from INSTALL.md does not.
 | `main.c` | Supervisor: restarts the worker after a crash, reboots if the video driver is stuck |
 | `video.c` | Sensor and encoders, rate control, snapshots |
 | `audio.c`, `isp.c` | Microphone; image controls, night vision, clock |
-| `hub.c`, `net.c` | Frame hand-over; the event loop with HTTP and RTSP |
+| `hub.c`, `net.c` | Frame hand-over between threads; the network loop |
+| `conn.c`, `http.c`, `rtsp.c` | Connections and their queues; the web server; the RTSP server |
+| `send.c`, `status.c` | RTP and MP4 packing, sending; load and viewers for the web page |
 | `h264.c`, `mp4.c` | Bitstream parsing, low-delay SPS; fragmented MP4 |
 | `auth.c`, `config.c`, `wifi.c` | Digest login; settings table; joining networks with fallback |
+| `util.c`, `md5.c` | Logging, clocks, files, strings; the hash that Digest login needs |
+
+Start reading at `src/fangd.h`: it shows the way of a picture through these files. Format changes with `clang-format`
+(settings in `.clang-format`).
 
 **Take care in `video.c`:** the vendor driver does not check its input. Carrying on after a failed call can crash the
 kernel, and only a reboot clears that.

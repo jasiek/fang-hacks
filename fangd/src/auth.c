@@ -1,62 +1,113 @@
-/* HTTP/RTSP Digest (RFC 2617, MD5: what every NVR and browser speaks). Nonces carry their own time and a keyed
-   hash, so nothing is stored per client. */
+/* Digest login for HTTP and RTSP (RFC 2617 with MD5, which every browser and recorder supports). A
+   nonce carries its own time and a keyed hash, so nothing has to be remembered per client. */
 #include "fangd.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-#define NONCE_LIFE 3600
-static char secret[33];
+#define NONCE_LIFETIME 3600 /* seconds */
+#define NONCE_LEN      40   /* 8 hex digits of time, 32 of hash */
 
-static void nonce_make(u32 t, char out[41]) {
-  if (!secret[0]) { u8 r[16]; random_bytes(r, 16); for (int i = 0; i < 16; i++) sprintf(secret + 2 * i, "%02x", r[i]); }
-  char h[33]; md5_hexf(h, "%08x:%s", t, secret);
-  sprintf(out, "%08x%s", t, h);
+static char server_key[33]; /* made at start, never leaves the camera */
+
+static void nonce_make(u32 time, char out[NONCE_LEN + 1]) {
+  if (!server_key[0]) {
+    u8 random[16];
+    random_bytes(random, sizeof random);
+    for (int i = 0; i < 16; i++)
+      sprintf(server_key + 2 * i, "%02x", random[i]);
+  }
+  char hash[33];
+  md5_hex_printf(hash, "%08x:%s", time, server_key);
+  sprintf(out, "%08x%s", time, hash);
 }
-static int nonce_ok(const char *n) {
-  char want[41];
-  if (strlen(n) != 40) return 0;
-  char ts[9]; memcpy(ts, n, 8); ts[8] = 0;
-  u32 t = strtoul(ts, 0, 16), now = now_ms() / 1000;
-  nonce_make(t, want);
-  return ct_equal(n, want) && now - t < NONCE_LIFE;
+
+static int nonce_ok(const char *nonce) {
+  if (strlen(nonce) != NONCE_LEN)
+    return 0;
+  char time_hex[9];
+  memcpy(time_hex, nonce, 8);
+  time_hex[8] = 0;
+  u32 made = strtoul(time_hex, 0, 16), now = now_ms() / 1000;
+  char expected[NONCE_LEN + 1];
+  nonce_make(made, expected);
+  return equal_const_time(nonce, expected) && now - made < NONCE_LIFETIME;
 }
-static int field(const char *s, const char *name, char *out, int cap) { /* name=value or name="value" */
-  int n = strlen(name);
+
+/* Finds name=value or name="value" in a comma-separated list. */
+static int get_field(const char *list, const char *name, char *out, int cap) {
+  const char *s = list;
+  int name_len = strlen(name);
   while (*s) {
-    while (*s == ' ' || *s == ',' || *s == '\t') s++;
-    const char *k = s;
-    while (*s && *s != '=' && *s != ',') s++;
-    if (*s != '=') continue;
-    int hit = s - k == n && !strncasecmp(k, name, n), i = 0, q = *++s == '"';
-    if (q) s++;
-    while (*s && (q ? *s != '"' : *s != ',' && *s != ' ')) { if (hit && i < cap - 1) out[i++] = *s; s++; }
-    if (q && *s) s++;
-    if (hit) { out[i] = 0; return 1; }
+    while (*s == ' ' || *s == ',' || *s == '\t')
+      s++;
+    const char *key = s;
+    while (*s && *s != '=' && *s != ',')
+      s++;
+    if (*s != '=')
+      continue;
+    int found = s - key == name_len && !strncasecmp(key, name, name_len);
+    s++;
+
+    int quoted = *s == '"', len = 0;
+    if (quoted)
+      s++;
+    while (*s && (quoted ? *s != '"' : *s != ',' && *s != ' ')) {
+      if (found && len < cap - 1)
+        out[len++] = *s;
+      s++;
+    }
+    if (quoted && *s)
+      s++;
+    if (found) {
+      out[len] = 0;
+      return 1;
+    }
   }
   return 0;
 }
 
-void auth_challenge(struct sb *b, const char *extra) {
-  char n[41]; nonce_make(now_ms() / 1000, n);
-  sb_fmt(b, "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", algorithm=MD5%s\r\n", REALM, n, extra);
+void auth_challenge(struct strbuf *b, const char *extra) {
+  char nonce[NONCE_LEN + 1];
+  nonce_make(now_ms() / 1000, nonce);
+  strbuf_printf(b, "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", algorithm=MD5%s\r\n",
+                AUTH_REALM, nonce, extra);
 }
 
-int auth_ok(const char *a, const char *method, const char *must_uri) {
-  if (!config_auth_on()) return 1;
-  if (!a || strncasecmp(a, "Digest ", 7)) return 0;
-  a += 7;
-  char user[64], nonce[64], uri[512], resp[40], qop[16] = "", nc[16] = "", cn[128] = "", ha2[33], want[33];
-  if (!field(a, "username", user, sizeof user) || !field(a, "nonce", nonce, sizeof nonce) ||
-      !field(a, "uri", uri, sizeof uri) || !field(a, "response", resp, sizeof resp)) return 0;
-  if (must_uri && strcmp(uri, must_uri)) return 0;
-  if (!nonce_ok(nonce) || !ct_equal(user, cfg.user)) return 0;
-  md5_hexf(ha2, "%s:%s", method, uri);
-  if (field(a, "qop", qop, sizeof qop)) {
-    if (strcmp(qop, "auth") || !field(a, "nc", nc, sizeof nc) || !field(a, "cnonce", cn, sizeof cn)) return 0;
-    md5_hexf(want, "%s:%s:%s:%s:%s:%s", cfg.ha1, nonce, nc, cn, qop, ha2);
-  } else md5_hexf(want, "%s:%s:%s", cfg.ha1, nonce, ha2);
-  for (char *p = resp; *p; p++) if (*p >= 'A' && *p <= 'F') *p |= 32;
-  return ct_equal(resp, want);
+int auth_ok(const char *authorization, const char *method, const char *uri) {
+  if (!config_has_password())
+    return 1;
+  if (!authorization || strncasecmp(authorization, "Digest ", 7))
+    return 0;
+  const char *fields = authorization + 7;
+
+  char user[64], nonce[64], signed_uri[512], response[40];
+  if (!get_field(fields, "username", user, sizeof user) ||
+      !get_field(fields, "nonce", nonce, sizeof nonce) ||
+      !get_field(fields, "uri", signed_uri, sizeof signed_uri) ||
+      !get_field(fields, "response", response, sizeof response))
+    return 0;
+  if (uri && strcmp(signed_uri, uri))
+    return 0;
+  if (!nonce_ok(nonce) || !equal_const_time(user, cfg.user))
+    return 0;
+
+  char request_hash[33], expected[33], qop[16];
+  md5_hex_printf(request_hash, "%s:%s", method, signed_uri);
+  if (get_field(fields, "qop", qop, sizeof qop)) {
+    char count[16], client_nonce[128];
+    if (strcmp(qop, "auth") || !get_field(fields, "nc", count, sizeof count) ||
+        !get_field(fields, "cnonce", client_nonce, sizeof client_nonce))
+      return 0;
+    md5_hex_printf(expected, "%s:%s:%s:%s:%s:%s", cfg.password_hash, nonce, count, client_nonce,
+                   qop, request_hash);
+  } else { /* the older form, used by many RTSP clients */
+    md5_hex_printf(expected, "%s:%s:%s", cfg.password_hash, nonce, request_hash);
+  }
+
+  for (char *p = response; *p; p++)
+    if (*p >= 'A' && *p <= 'F')
+      *p |= 0x20; /* lower case */
+  return equal_const_time(response, expected);
 }

@@ -21,12 +21,12 @@ build/web.c: web/index.html
 	@mkdir -p build
 	gzip -9nc $< > build/index.gz
 	{ echo '#include "../src/fangd.h"'; echo 'const u8 web_index_gz[] = {'; od -An -v -tu1 build/index.gz | sed 's/  */,/g;s/^,//;s/$$/,/'; echo '};'; echo 'const unsigned web_index_gz_len = sizeof web_index_gz;'; } > $@
-build/fangd: $(SRC) src/fangd.h build/web.c
+build/fangd: $(SRC) $(wildcard src/*.h) build/web.c
 	$(CC) $(CFLAGS) -o $@ $(SRC) build/web.c -lpthread
 	$(STRIP) $@
 	@ls -l $@; file $@
 inside-test: build/web.c
-	$(CC) $(CFLAGS) -Isrc -o build/test test/test.c src/util.c src/config.c src/h264.c src/mp4.c src/auth.c src/hub.c -lpthread
+	$(CC) $(CFLAGS) -Isrc -o build/test test/test.c src/util.c src/md5.c src/config.c src/h264.c src/mp4.c src/auth.c src/hub.c -lpthread
 	qemu-arm-static build/test
 clean:
 	rm -rf build dist
