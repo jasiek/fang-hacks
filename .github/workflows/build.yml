@@ -1,0 +1,69 @@
+name: SD card
+
+# Every push and pull request: test, build, keep the card files with the run.
+# A tag like v0.1.0: the same, then a GitHub release with those files.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: fangd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag matches the version in the source
+        if: startsWith(github.ref, 'refs/tags/')
+        run: grep -qx "#define VERSION \"${GITHUB_REF_NAME#v}\"" src/fangd.h
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Toolchain
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: fangd
+          load: true
+          tags: fangd-build
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: make test
+      - run: make sdcard
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xiaofang-sdcard
+          path: fangd/dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: xiaofang-sdcard
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "fangd ${GITHUB_REF_NAME#v}" \
+            --notes "Flash the \`.img.zip\` to a microSD card, or copy the contents of \`-files.zip\` onto a FAT32 card. Then follow [INSTALL.md](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/fangd/INSTALL.md)."

@@ -1,5 +1,9 @@
 # Fang Hacks
 
+> **New in this fork: [fangd](fangd/README.md)**, a single program with a live web page, web settings and RTSP.
+> It starts from an SD card without the Xiaomi app and without changing the camera: [how to install](fangd/INSTALL.md).
+> The rest of this page describes the original fang-hacks.
+
 Collection of modifications for the XiaoFang WiFi Camera
 
 **For questions, support and collaboration please join us on gitter. The discord channel is not used anymore.**

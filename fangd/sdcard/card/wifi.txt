@@ -1,0 +1,4 @@
+# Your 2.4 GHz Wi-Fi. Fill in the two lines below and save. For an open network leave PASSWORD empty.
+# The camera reads this file when it gets power, then empties it.
+SSID=
+PASSWORD=
