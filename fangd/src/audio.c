@@ -116,5 +116,6 @@ void audio_start(void) {
   pthread_t t; pthread_attr_t a;
   pthread_attr_init(&a);
   pthread_attr_setstacksize(&a, 32 * 1024);
+  pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
   if (pthread_create(&t, &a, audio_main, 0)) logf_("audio: no thread");
 }

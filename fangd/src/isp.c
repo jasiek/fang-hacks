@@ -68,11 +68,13 @@ void isp_tick(void) {
   if (want != night) go(want);
 }
 
+void tz_init(void) {
+  setenv("TZ", cfg.tz[0] ? cfg.tz : "UTC0", 1);
+  tzset();
+}
 /* The chip draws the time from the kernel clock and the kernel's own time zone. musl's settimeofday() drops the
    zone, hence the bare system call. Its time argument must not be null: then the first call shifts the clock. */
 void tz_apply(void) {
-  setenv("TZ", cfg.tz[0] ? cfg.tz : "UTC0", 1);
-  tzset();
   time_t t = time(0);
   struct tm tm; localtime_r(&t, &tm);
   struct timezone z = { .tz_minuteswest = (int)(-tm.tm_gmtoff / 60) };

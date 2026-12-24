@@ -23,7 +23,7 @@ case "$1" in
   uninstall)
     [ -x "$D/20-fangd" ] && { "$D/20-fangd" stop; rm "$D/20-fangd"; }
     for s in $OLD; do [ -e "$OFF/$s" ] && { mv "$OFF/$s" "$D/$s"; "$D/$s" start; }; done
-    [ -x /tmp/boa ] && /tmp/boa >/dev/null 2>&1
+    [ -x /tmp/boa ] && /tmp/boa </dev/null >/dev/null 2>&1
     sync; echo "fangd removed, old services restored (settings kept in $H/etc/fangd.conf)" ;;
   *) echo "usage: setup.sh install|uninstall"; exit 2 ;;
 esac

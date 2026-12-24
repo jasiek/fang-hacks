@@ -25,6 +25,7 @@ void md5_hexf(char out[33], const char *fmt, ...) __attribute__((format(printf, 
 int base64(const u8 *in, int n, char *out); /* out needs 4*(n+2)/3+1 */
 int ct_equal(const char *a, const char *b); /* constant time */
 int read_file(const char *path, char *buf, int cap); /* bytes read, NUL-terminated, or -1 */
+int read_tail(const char *path, char *buf, int cap); /* the same for the end of the file, whole lines */
 int write_file(const char *path, const char *text);  /* for /proc and /sys; 0 on success */
 int url_decode(char *s); /* in place; -1 on malformed or control characters */
 extern const char *log_path;
@@ -48,7 +49,7 @@ enum { SUB_H264, SUB_MJPEG };
 enum { NIGHT_AUTO, NIGHT_DAY, NIGHT_ON };
 extern struct config cfg;
 void config_load(const char *path);
-int config_save(void);
+int config_save(const struct config *c);
 /* Sets one key from text. 0 ok, 1 ok but needs a restart, -1 unknown key, -2 bad value. */
 int config_set(struct config *c, const char *key, const char *val);
 void config_json(struct sb *b); /* values plus schema, never the password hash */
@@ -85,7 +86,8 @@ int h264_split(struct frame *f, struct params *p, int *params_changed); /* fills
 /* ---- video.c / audio.c ---- */
 extern struct params vparams[2];
 extern volatile int vparams_ready[2];
-extern volatile u64 video_beat; /* ms of the last sensor frame */
+/* Heartbeats are the low 32 bits of now_ms(): this CPU cannot read or write 64 at once. Compare by difference. */
+extern volatile u32 video_beat; /* last sensor frame; 0 before the first */
 extern volatile int sensor_fps10, video_qp[2];
 void video_start(void);
 void audio_start(void);
@@ -96,7 +98,8 @@ void isp_init(void);
 void isp_apply(void); /* image settings, OSD, LED from cfg */
 void isp_tick(void);  /* once a second: day/night */
 int isp_is_night(void);
-void tz_apply(void);
+void tz_init(void);   /* reads the time zone setting; before any thread starts, setenv is not thread safe */
+void tz_apply(void);  /* hands the current offset to the kernel, for the clock on the picture */
 
 /* ---- wifi.c ---- */
 int wifi_start_scan(void);                              /* -1 if a job is running */
@@ -114,7 +117,7 @@ void auth_challenge(struct sb *b, const char *proto_header_end); /* WWW-Authenti
 int auth_ok(const char *authorization, const char *method, const char *must_uri);
 
 /* ---- net.c ---- */
-extern volatile u64 *net_beat; /* tells the supervisor that the loop turns */
+extern volatile u32 *net_beat; /* tells the supervisor that the loop turns */
 void net_run(void) __attribute__((noreturn));
 
 /* ---- embedded page (generated) ---- */

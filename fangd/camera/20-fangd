@@ -24,7 +24,8 @@ stop()
   [ "$pid" ] || return 0
   kill "$pid" 2>/dev/null
   i=0
-  while [ -e "$PIDFILE" ] && [ $i -lt 12 ]; do sleep 1; i=$((i + 1)); done
+  while kill -0 "$pid" 2>/dev/null && [ $i -lt 12 ]; do sleep 1; i=$((i + 1)); done
+  [ $i -lt 12 ] || for p in $(pidof fangd); do kill -9 "$p"; done
   rm -f "$PIDFILE"
 }
 

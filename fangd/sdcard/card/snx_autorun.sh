@@ -63,7 +63,12 @@ boot() {
   wifi_txt; bad=$?
   stop_stock
   leds_init
-  cp "$F/fangd" $RUN/fangd && chmod 755 $RUN/fangd   # runs from memory, so pulling the card out does not crash it
+  # runs from memory, so pulling the card out does not crash it
+  if ! { cp "$F/fangd" $RUN/fangd && chmod 755 $RUN/fangd && $RUN/fangd -v; }; then
+    log "fangd/fangd is missing or damaged"; led orange
+    status "fangd/fangd is missing or damaged. Copy the files to this card again."
+    return 1
+  fi
 
   if [ -f "$WIFI" ]; then
     for p in $(pidof wpa_supplicant) $(pidof udhcpc); do kill $p; done

@@ -122,6 +122,19 @@ int read_file(const char *path, char *buf, int cap) {
   buf[n] = 0;
   return n;
 }
+int read_tail(const char *path, char *buf, int cap) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  off_t size = lseek(fd, 0, SEEK_END), from = size > cap - 1 ? size - (cap - 1) : 0;
+  lseek(fd, from, SEEK_SET);
+  int n = 0, r;
+  while (n < cap - 1 && (r = read(fd, buf + n, cap - 1 - n)) > 0) n += r;
+  close(fd);
+  buf[n] = 0;
+  char *nl = from ? strchr(buf, '\n') : 0;
+  if (nl) { n -= nl + 1 - buf; memmove(buf, nl + 1, n + 1); }
+  return n;
+}
 int write_file(const char *path, const char *text) {
   int fd = open(path, O_WRONLY | O_CLOEXEC);
   if (fd < 0) return -1;

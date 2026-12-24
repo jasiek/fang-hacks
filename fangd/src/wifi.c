@@ -106,15 +106,20 @@ static void *join(void *arg) {
   (void)arg;
   char out[256], id[12], hex[65] = "", q[70];
   int old = connected_id(), ok = 0;
-  if (WPA(out, "add_network") <= 0) { done("could not reach wpa_supplicant"); return 0; }
-  int nid = atoi(out);
+  char *end = out;
+  int nid = WPA(out, "add_network") > 0 ? (int)strtol(out, &end, 10) : -1;
+  if (end == out || nid < 0) { /* "FAIL" must not pass for network 0, which is the saved one */
+    memset(psk, 0, sizeof psk);
+    done("could not reach wpa_supplicant");
+    return 0;
+  }
   snprintf(id, sizeof id, "%d", nid);
   for (int i = 0; ssid[i]; i++) sprintf(hex + 2 * i, "%02x", (u8)ssid[i]);
   snprintf(q, sizeof q, "\"%s\"", psk);
-  if (nid > 0 || (nid == 0 && old != 0))
-    ok = wpa_ok("set_network", id, "ssid", hex) && wpa_ok("set_network", id, "scan_ssid", "1") &&
-         (psk[0] ? wpa_ok("set_network", id, "key_mgmt", "WPA-PSK") && wpa_ok("set_network", id, "psk", q)
-                 : wpa_ok("set_network", id, "key_mgmt", "NONE"));
+  ok = wpa_ok("set_network", id, "ssid", hex) && wpa_ok("set_network", id, "scan_ssid", "1") &&
+       (psk[0] ? wpa_ok("set_network", id, "key_mgmt", "WPA-PSK") && wpa_ok("set_network", id, "psk", q)
+               : wpa_ok("set_network", id, "key_mgmt", "NONE"));
+  memset(q, 0, sizeof q);
   if (ok) {
     sleep(1); /* let the reply that says "connecting" leave first */
     ok = wpa_ok("select_network", id, 0, 0);
@@ -125,17 +130,18 @@ static void *join(void *arg) {
     run(out, sizeof out, 5, (const char *const[]){ "/bin/killall", "-USR1", "udhcpc", 0 });
     if (access("/bin/killall", X_OK)) run(out, sizeof out, 5, (const char *const[]){ "/usr/bin/killall", "-USR1", "udhcpc", 0 });
     logf_("wifi: joined the new network");
-    memset(q, 0, sizeof q);
-    done(save_conf() ? "connected, but the card could not be written" : "connected and saved");
+    int bad = save_conf();
+    memset(psk, 0, sizeof psk); /* before done(): from then on a new job may fill it */
+    done(bad ? "connected, but the card could not be written" : "connected and saved");
   } else {
     wpa_ok("remove_network", id, 0, 0);
     if (old >= 0) { snprintf(id, sizeof id, "%d", old); wpa_ok("select_network", id, 0, 0); }
     wpa_ok("enable_network", "all", 0, 0);
     wpa_ok("reassociate", 0, 0, 0);
     logf_("wifi: could not join the new network, went back");
+    memset(psk, 0, sizeof psk);
     done("could not connect, went back to the previous network");
   }
-  memset(psk, 0, sizeof psk);
   return 0;
 }
 

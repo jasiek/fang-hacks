@@ -13,7 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-volatile u64 *net_beat; /* shared with the child */
+volatile u32 *net_beat; /* shared with the child */
 static volatile sig_atomic_t quit;
 static void on_quit(int s) { (void)s; quit = 1; }
 
@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     else { fprintf(stderr, "usage: fangd [-c config] [-w wpa_supplicant.conf] [-l logfile] [-p pidfile] [-d] [-v]\n"); return 2; }
   }
   config_load(conf);
-  tz_apply();
+  tz_init();
   if (daemonize) {
     if (fork() > 0) _exit(0);
     setsid();
@@ -59,28 +59,30 @@ int main(int argc, char **argv) {
     if (pid < 0) { sleep(2); continue; }
     if (!pid) { child(); _exit(1); }
     int st = 0, killed = 0;
-    *net_beat = now_ms();
+    *net_beat = (u32)now_ms();
     while (waitpid(pid, &st, WNOHANG) == 0) {
       usleep(200000);
-      u64 silent = now_ms() - *net_beat;
+      u32 beat = *net_beat; /* read first: the child may move it on meanwhile */
+      int silent = (int)((u32)now_ms() - beat);
       if (!killed && (quit || silent > 30000)) {
         if (!quit) logf_("child %d is not responding, killing it", pid);
         kill(pid, SIGKILL);
-        killed = 1; *net_beat = now_ms();
+        killed = 1; *net_beat = (u32)now_ms();
       } else if (killed && silent > 10000) {
         logf_("child %d does not die: the video driver is stuck", pid);
         if (quit) return 1;
         if (now_ms() > 300000) { sync(); reboot(RB_AUTOBOOT); } /* not in the first 5 minutes: never a boot loop */
-        *net_beat = now_ms();
+        *net_beat = (u32)now_ms();
       }
     }
     if (quit) break;
-    if (WIFEXITED(st) && WEXITSTATUS(st) == EXIT_RESTART) { wait_s = 1; config_load(conf); continue; }
+    if (WIFEXITED(st) && WEXITSTATUS(st) == EXIT_RESTART) { wait_s = 1; config_load(conf); tz_init(); continue; }
     logf_("child ended (%s %d), restarting in %d s", WIFSIGNALED(st) ? "signal" : "exit", WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st), wait_s);
     if (now_ms() - t0 > 60000) wait_s = 1;
     for (int i = 0; i < wait_s * 10 && !quit; i++) usleep(100000);
     if (wait_s < 30) wait_s *= 2;
     config_load(conf);
+    tz_init();
   }
   if (pidfile) unlink(pidfile);
   return 0;

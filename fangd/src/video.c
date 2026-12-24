@@ -38,7 +38,7 @@ struct sbuf { /* the vendor's v4l2_buffer is 24 bytes longer than the standard o
 
 struct params vparams[2];
 volatile int vparams_ready[2], sensor_fps10, video_qp[2];
-volatile u64 video_beat;
+volatile u32 video_beat;
 
 struct enc {
   int fd, stream, w, h, jpeg, quality;
@@ -227,14 +227,14 @@ static void *video_main(void *arg) {
   sub_open();
   for (int i = 0; i < NBUF; i++) { struct sbuf b = mkbuf(CAP, V4L2_MEMORY_MMAP, i); xioctl(sensor, SNX_QBUF, &b, "QBUF sensor"); }
   stream_on(sensor, CAP, 1);
-  video_beat = now_ms();
+  video_beat = (u32)now_ms() | 1; /* never 0 */
   u32 fps_t = now_90k(); int fps_n = 0;
   for (;;) {
     struct sbuf s = mkbuf(CAP, V4L2_MEMORY_MMAP, 0);
     xioctl(sensor, SNX_DQBUF, &s, "DQBUF sensor"); /* net.c watches video_beat in case this never returns */
     if (s.index >= NBUF) fatal("video: bad sensor buffer %u", s.index);
     u32 ts = now_90k();
-    video_beat = now_ms();
+    video_beat = (u32)now_ms() | 1; /* never 0 */
     if (++fps_n, ts - fps_t >= 180000) { sensor_fps10 = (int)(fps_n * 900000LL / (ts - fps_t)); fps_n = 0; fps_t = ts; }
 
     int run[2], n[2] = { 0 }; u32 dt[2] = { 0 };
@@ -255,8 +255,8 @@ static void *video_main(void *arg) {
     for (int i = 0; i < 2; i++) if (run[i]) n[i] = enc_wait(&enc[i]);
 
     /* A snapshot borrows the substream's encoder for one frame, since a third context is not possible. */
-    int sn = 0;
-    if (hub_snap && !enc[1].jpeg) {
+    int sn = 0, borrowed = hub_snap && !enc[1].jpeg;
+    if (borrowed) {
       if (run[1]) emit(&enc[1], ST_SUB, n[1], ts, dt[1], cfg.sub_kbps);
       run[1] = 0;
       enc_close(&enc[1]);
@@ -272,9 +272,8 @@ static void *video_main(void *arg) {
       emit(&enc[1], ST_SUB, n[1], ts, dt[1], cfg.sub_kbps);
       if (enc[1].jpeg && hub_snap) { hub_snap = 0; emit(&enc[1], ST_JPEG, n[1], ts, 0, 0); }
     }
-    if (sn) {
-      hub_snap = 0;
-      emit(&enc[1], ST_JPEG, sn, ts, 0, 0);
+    if (borrowed) {
+      if (sn) { hub_snap = 0; emit(&enc[1], ST_JPEG, sn, ts, 0, 0); } /* no picture: the next frame tries again */
       enc_close(&enc[1]);
       sub_open();
     }

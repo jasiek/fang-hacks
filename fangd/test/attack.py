@@ -48,6 +48,24 @@ while time.time() - start < 6 and sent < 3_000_000:
         break
 s.close()
 
+# a client that asks to close still gets its picture and its stream
+for path in ("/snapshot.jpg", "/stream/main.mp4"):
+    with socket.create_connection((HOST, 80), 4) as s:
+        s.settimeout(8)
+        s.sendall(b"GET %s HTTP/1.1\r\nConnection: close\r\n\r\n" % path.encode())
+        got = 0
+        while got < 5000 and (data := s.recv(4096)):
+            got += len(data)
+    if got < 5000:
+        sys.exit(f"FAIL: {path} with Connection: close sent only {got} bytes")
+
+# channel numbers outside one byte
+with socket.create_connection((HOST, 554), 4) as s:
+    s.settimeout(3)
+    s.sendall(b"SETUP rtsp://x/main/track0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;interleaved=-1\r\n\r\n")
+    if b"interleaved=0-1" not in s.recv(500):
+        sys.exit("FAIL: a negative channel was accepted")
+
 crashes = log().count("child ended") - before
 print(f"{crashes} crashes, {sent} request bytes taken without reading replies")
 sys.exit(crashes > 0 or sent >= 3_000_000)

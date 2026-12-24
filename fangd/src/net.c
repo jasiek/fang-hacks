@@ -162,7 +162,7 @@ static int build_rtsp(struct conn *c) {
     if (!t->tcp) break; /* handled by send_udp */
     u64 now = now_ms();
     if (now >= t->next_sr) {
-      if (k) break; /* reports go first in a batch, there is one slot for them */
+      if (hn) break; /* a report goes first in a batch, and hdr has room for one */
       t->next_sr = now + 5000;
       int n = sender_report(t, a, h + 4);
       h[0] = '$'; h[1] = t->ch + 1; put16(h + 2, n);
@@ -261,7 +261,7 @@ static int pump(struct conn *c) {
         continue;
       }
     } else {
-      if (c->closing) return -1;
+      if (c->closing && c->mode == M_NONE) return -1; /* "Connection: close" still gets its picture or stream */
       c->iovi = c->iovn = 0;
       int more = 0;
       if (c->mode == M_RTSP && c->playing) {
@@ -336,11 +336,12 @@ static void status_json(struct sb *b) {
 
 static void stream_mode(struct conn *c, int mode, int vs, const char *type) {
   sb_fmt(&c->out, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n", type);
-  c->mode = mode; c->vs = vs; c->wait_key = 1;
+  c->mode = mode; c->vs = vs; c->wait_key = 1; c->closing = 0;
   if (vs < 2) hub_key[vs] = 1;
   recount();
 }
 static void config_post(struct conn *c, char *body) {
+  if (restart_in || restart_at) { http_text(c, 409, "restarting, try again in a moment"); return; }
   struct config next = cfg;
   int restart = 0; char *save;
   for (char *kv = strtok_r(body, "&", &save); kv; kv = strtok_r(0, "&", &save)) {
@@ -356,10 +357,8 @@ static void config_post(struct conn *c, char *body) {
     restart |= r;
   }
   if (next.http_port == next.rtsp_port) { http_text(c, 400, "the two ports must differ"); return; }
-  struct config old = cfg;
-  cfg = next;
-  if (config_save()) { cfg = old; http_text(c, 500, "could not write the settings to the card"); return; }
-  isp_apply();
+  if (config_save(&next)) { http_text(c, 500, "could not write the settings to the card"); return; }
+  if (!restart) { cfg = next; isp_apply(); } /* otherwise the restarted process reads them: the running streams keep their format */
   http_reply(c, 200, "application/json", 0, restart ? "{\"restart\":1}" : "{\"restart\":0}", 13);
   if (restart) restart_in = 700;
 }
@@ -378,10 +377,12 @@ static void password_post(struct conn *c, char *body) {
   char *u = form(b1, "user"), *p = form(b2, "password");
   if (!u || !p || !*u || strlen(u) > 31 || strpbrk(u, ":\"\\")) { http_text(c, 400, "user name: 1 to 31 characters, without : \" or \\"); return; }
   if (strlen(p) < 8 || strlen(p) > 63) { http_text(c, 400, "password: 8 to 63 characters"); return; }
-  struct config old = cfg;
-  strcpy(cfg.user, u);
-  md5_hexf(cfg.ha1, "%s:%s:%s", u, REALM, p);
-  if (config_save()) { cfg = old; http_text(c, 500, "could not write the settings to the card"); return; }
+  if (restart_in || restart_at) { http_text(c, 409, "restarting, try again in a moment"); return; }
+  struct config next = cfg;
+  strcpy(next.user, u);
+  md5_hexf(next.ha1, "%s:%s:%s", u, REALM, p);
+  if (config_save(&next)) { http_text(c, 500, "could not write the settings to the card"); return; }
+  cfg = next;
   logf_("password changed from %s", c->ip);
   http_text(c, 200, "ok");
 }
@@ -430,7 +431,7 @@ static void http_request(struct conn *c, char *req, char *body) {
   else if (!strcmp(path, "/api/wifi")) { wifi_json(&b); http_sb(c, &b); }
   else if (!strcmp(path, "/api/log")) {
     char *t = malloc(16384); struct sb s = { 0 };
-    if (t && log_path && read_file(log_path, t, 16384) > 0) sb_add(&s, t, strlen(t));
+    if (t && log_path && read_tail(log_path, t, 16384) > 0) sb_add(&s, t, strlen(t));
     http_reply(c, 200, "text/plain; charset=utf-8", 0, s.p ? s.p : "", s.len);
     free(t); free(s.p);
   }
@@ -503,9 +504,10 @@ static void rtsp_request(struct conn *c, char *req) {
     if (tcp) { /* one transport for the whole session keeps the sender simple; clients never mix */
       n.tcp = 1; n.ch = track * 2;
       char *il = strstr(tcp, "interleaved=");
-      if (il && (n.ch = atoi(il + 12)) > 254) n.ch = track * 2;
+      if (il) n.ch = atoi(il + 12);
+      if (n.ch < 0 || n.ch > 254) n.ch = track * 2;
     } else if (cp && !strstr(v, "multicast") && sscanf(cp, "client_port=%d-%d", &a, &b) >= 1 && a > 1023 && a < 65535 && rtp_fd >= 0) {
-      if (!b) b = a + 1;
+      if (b < 1024 || b > 65535) b = a + 1;
       socklen_t l = sizeof n.rtp;
       getpeername(c->fd, (void *)&n.rtp, &l); /* only ever back to the peer itself */
       n.rtcp = n.rtp; n.rtp.sin_port = htons(a); n.rtcp.sin_port = htons(b);
@@ -596,7 +598,7 @@ static void deliver(struct frame *list) {
     if (f->stream < NSTREAM) { stat_[f->stream].frames++; stat_[f->stream].bytes += f->len; }
     for (int i = 0; i < MAXCONN; i++) {
       struct conn *c = conns[i];
-      if (!c || c->closing) continue;
+      if (!c || (c->closing && c->mode == M_NONE)) continue;
       if (f->stream == ST_JPEG) {
         if (c->mode != M_SNAP) continue;
         c->mode = M_NONE;
@@ -633,7 +635,8 @@ static void every_second(u64 now) {
     t_stat = now;
     cpu_sample();
   }
-  if (video_beat && now > video_beat + 10000) fatal("video: no frame from the sensor for 10 s");
+  u32 beat = video_beat;
+  if (beat && (int)((u32)now - beat) > 10000) fatal("video: no frame from the sensor for 10 s");
   for (int i = 0; i < MAXCONN; i++) {
     struct conn *c = conns[i];
     if (!c) continue;
@@ -672,7 +675,7 @@ void net_run(void) {
     for (int i = 0; i < MAXCONN; i++) if (conns[i]) { who[n - 5] = i; p[n++] = (struct pollfd){ conns[i]->fd, (conns[i]->out.len < OUTMAX ? POLLIN : 0) | (conns[i]->blocked ? POLLOUT : 0), 0 }; }
     if (poll(p, n, 500) < 0 && errno != EINTR) fatal("poll: %s", strerror(errno));
     u64 now = now_ms();
-    *net_beat = now;
+    *net_beat = (u32)now;
     char junk[1500];
     if (p[3].revents & POLLIN) while (recv(rtp_fd, junk, sizeof junk, MSG_DONTWAIT) > 0) {}
     if (p[4].revents & POLLIN) while (recv(rtcp_fd, junk, sizeof junk, MSG_DONTWAIT) > 0) {}

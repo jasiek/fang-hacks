@@ -21,6 +21,10 @@ int main(void) {
   strcpy(b, "a%20b+c%C4%85"); T(!url_decode(b) && !strcmp(b, "a b c\xc4\x85"));
   strcpy(b, "x%0a"); T(url_decode(b)); strcpy(b, "x%4"); T(url_decode(b)); strcpy(b, "%zz"); T(url_decode(b));
 
+  /* tail of a file: whole lines only */
+  FILE *tf = fopen("/tmp/fangd-tail", "w"); fputs("first\nsecond\nthird\n", tf); fclose(tf);
+  T(read_tail("/tmp/fangd-tail", b, 10) == 6 && !strcmp(b, "third\n")); T(read_tail("/tmp/fangd-tail", b, sizeof b) == 19);
+
   /* config: defaults, bounds, enum, round trip, bad file lines */
   char path[] = "/tmp/fangd-test.conf"; unlink(path);
   config_load(path);
@@ -32,7 +36,7 @@ int main(void) {
   T(config_set(&cfg, "nope", "1") == -1 && config_set(&cfg, "device.name", "a\nb=c") == -2);
   T(config_set(&cfg, "device.name", "0123456789012345678901234567890") == 0 && config_set(&cfg, "device.name", "01234567890123456789012345678901") == -2);
   strcpy(cfg.user, "admin"); md5_hexf(cfg.ha1, "admin:%s:secret12", REALM);
-  T(config_save() == 0);
+  T(config_save(&cfg) == 0);
   memset(&cfg, 0, sizeof cfg); config_load(path);
   T(cfg.main_kbps == 3000 && cfg.sub_codec == SUB_MJPEG && config_auth_on() && strlen(cfg.name) == 31);
   struct sb j = { 0 }; config_json(&j); T(!strstr(j.p, cfg.ha1) && strstr(j.p, "\"main.kbps\":{\"restart\":0,\"value\":3000")); free(j.p);

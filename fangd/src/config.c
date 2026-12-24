@@ -21,7 +21,7 @@ struct item {
 #define S(k, f, def, fl) { k, T_STR, offsetof(struct config, f), 0, sizeof ((struct config *)0)->f - 1, 0, fl, def }
 static const struct item items[] = {
   S("device.name", name, "xiaofang", 0),
-  S("device.tz", tz, "UTC0", 0),
+  S("device.tz", tz, "UTC0", F_RESTART),
   E("device.led", led, "off|on", 2, 1, 0),
   S("auth.user", user, "", F_HIDDEN),
   S("auth.ha1", ha1, "", F_HIDDEN),
@@ -113,7 +113,7 @@ void config_load(const char *path) {
 }
 
 /* Written beside the old file and renamed over it, so power loss leaves one or the other. */
-int config_save(void) {
+int config_save(const struct config *c) {
   char tmp[210];
   snprintf(tmp, sizeof tmp, "%s.new", cfg_path);
   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -121,10 +121,10 @@ int config_save(void) {
   struct sb b = { 0 };
   sb_fmt(&b, "# fangd settings. Edited by the web page; safe to edit by hand while fangd is stopped.\n");
   for (const struct item *it = items; it < items + NITEMS; it++) {
-    void *p = (char *)&cfg + it->off; char name[32];
-    if (it->type == T_STR) sb_fmt(&b, "%s=%s\n", it->key, (char *)p);
-    else if (it->type == T_INT) sb_fmt(&b, "%s=%d\n", it->key, *(int *)p);
-    else { enum_name(it->sdef, *(int *)p, name, sizeof name); sb_fmt(&b, "%s=%s\n", it->key, name); }
+    const void *p = (const char *)c + it->off; char name[32];
+    if (it->type == T_STR) sb_fmt(&b, "%s=%s\n", it->key, (const char *)p);
+    else if (it->type == T_INT) sb_fmt(&b, "%s=%d\n", it->key, *(const int *)p);
+    else { enum_name(it->sdef, *(const int *)p, name, sizeof name); sb_fmt(&b, "%s=%s\n", it->key, name); }
   }
   int ok = write(fd, b.p, b.len) == b.len && fsync(fd) == 0;
   if (close(fd)) ok = 0;
