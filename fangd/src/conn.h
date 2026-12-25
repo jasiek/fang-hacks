@@ -111,6 +111,26 @@ void status_count_frame(const struct frame *f);
 void status_every_second(u64 now);
 void status_json(struct strbuf *b);
 
+/* ---- lan.c: the local network ---- */
+
+struct lan {
+  struct in_addr address, netmask; /* 0 while there is none */
+  u8 mac[6];
+};
+extern struct lan lan;
+void lan_update(void); /* every second */
+int lan_is_neighbor(struct in_addr from);
+int lan_open(int port, int hops);
+void lan_join(int fd, const char *group);
+void lan_report_membership(const char *group);
+
+/* ---- onvif.c: for Home Assistant and video recorders ---- */
+
+int onvif_open(int http_port); /* returns the socket for searches, or -1 */
+void onvif_receive(void);
+void onvif_every_second(void);
+void onvif_request(struct conn *c, const char *service, const char *xml, int logged_in);
+
 /* ---- mdns.c: the name xiaofang.local ---- */
 
 int mdns_open(int http_port, int rtsp_port); /* returns the socket, or -1 */

@@ -1,5 +1,6 @@
 /* Unit tests for everything that does not need the camera. */
-#include "../src/mdns.c" /* the file itself: most of what is tested here is static */
+#include "../src/mdns.c" /* the files themselves: most of what is tested here is static */
+#include "../src/onvif.c"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,7 +252,7 @@ static void test_mp4(struct h264_params *params) {
 static void mdns_start(const char *name, int number) {
   strcpy(name_in_settings, name);
   name_number = number;
-  address.s_addr = inet_addr("192.168.1.50");
+  lan.address.s_addr = inet_addr("192.168.1.50");
   services[SERVICE_HTTP].port = 80;
   services[SERVICE_RTSP].port = 554;
   make_names();
@@ -345,11 +346,11 @@ static void test_mdns_answers(void) {
 
 /* The packet that a device at this address sends when it has (or, as a probe, wants) our name. */
 static void other_device(struct packet *p, const char *its_address, int is_probe) {
-  struct in_addr ours = address;
-  address.s_addr = inet_addr(its_address);
+  struct in_addr ours = lan.address;
+  lan.address.s_addr = inet_addr(its_address);
   put_header(p, 0, is_probe ? 0 : FLAGS_ANSWER, 0, is_probe ? 0 : 1, is_probe ? 1 : 0, 0);
   put_record(p, HOST_A, RECORD_TTL, CLASS_IN);
-  address = ours;
+  lan.address = ours;
 }
 
 static void test_mdns_conflicts(void) {
@@ -417,6 +418,159 @@ static void test_mdns_broken_packets(void) {
   CHECK(rounds == 30000); /* still alive */
 }
 
+/* ---- onvif.c ---- */
+
+volatile int audio_available;
+static int reply_code;
+static char reply_text[8192];
+
+void http_reply(struct conn *c, int code, const char *type, const char *headers, const void *body,
+                int len) {
+  (void)c, (void)type, (void)headers;
+  reply_code = code;
+  if (len >= (int)sizeof reply_text)
+    len = sizeof reply_text - 1; /* then it is not well-formed */
+  memcpy(reply_text, body, len);
+  reply_text[len] = 0;
+}
+
+/* Whether each element is closed, in the right order. */
+static int is_well_formed(const char *xml) {
+  const char *open[30];
+  int depth = 0;
+  for (const char *p = strchr(xml, '<'); p; p = strchr(p, '<')) {
+    p++;
+    int len = strcspn(p, " />");
+    const char *end = strpbrk(p, "<>");
+    if (!end || *end != '>')
+      return 0;
+    if (*p == '/') {
+      len = strcspn(p + 1, ">");
+      if (!depth || strncmp(open[--depth], p + 1, len) || !strchr(" >", open[depth][len]))
+        return 0;
+    } else if (*p != '?' && end[-1] != '/') {
+      if (depth == 30)
+        return 0;
+      open[depth++] = p;
+    }
+    p = end;
+  }
+  return depth == 0;
+}
+
+static int contains(const char *text) {
+  return strstr(reply_text, text) != 0;
+}
+
+static void ask_onvif(const char *service, const char *user, const char *question) {
+  char xml[1000];
+  struct conn c = { .fd = -1 };
+  snprintf(xml, sizeof xml,
+           "<S:Envelope><S:Header><w:Username>%s</w:Username></S:Header><S:Body>%s</S:Body></"
+           "S:Envelope>",
+           user, question);
+  onvif_request(&c, service, xml, 0);
+  CHECK(is_well_formed(reply_text));
+}
+
+static void test_onvif_answers(void) {
+  strcpy(cfg.user, "a&b");
+  strcpy(cfg.name, "Front door <1>");
+  strcpy(cfg.timezone, "<+03>-3");
+  for (audio_available = 0; audio_available < 2; audio_available++) {
+    for (const struct operation *o = operations; o < operations + NUM_OPERATIONS; o++) {
+      char question[200];
+      snprintf(question, sizeof question,
+               "<x:%s xmlns:x='y'><ProfileToken>main</ProfileToken></x:%s>", o->name, o->name);
+      ask_onvif(o->service, "a&amp;b", question);
+      CHECK(reply_code == 200);
+      ask_onvif(o->service, "someone", question);
+      CHECK(reply_code == (o->flags & FOR_ALL ? 200 : 400));
+    }
+  }
+  ask_onvif("media", "", "<GetProfiles/>");
+  CHECK(contains("NotAuthorized") && !contains("main"));
+  ask_onvif("device", "a&amp;b", "<SystemReboot/>");
+  CHECK(reply_code == 400 && contains("not implemented"));
+  ask_onvif("device", "a&amp;b", "");
+  CHECK(reply_code == 400);
+
+  cfg.sub_codec = SUB_H264;
+  ask_onvif("media", "a&amp;b", "<GetProfiles/>");
+  CHECK(contains("token=\"main\"") && contains("token=\"sub\""));
+  ask_onvif("media", "a&amp;b", "<GetStreamUri><ProfileToken> sub </ProfileToken></GetStreamUri>");
+  CHECK(reply_code == 200 && contains("/sub</tt:Uri>"));
+  cfg.sub_codec = !SUB_H264;
+  ask_onvif("media", "a&amp;b", "<GetProfiles/>");
+  CHECK(contains("token=\"main\"") && !contains("token=\"sub\""));
+  ask_onvif("media", "a&amp;b", "<GetStreamUri><ProfileToken>sub</ProfileToken></GetStreamUri>");
+  CHECK(reply_code == 400 && contains("No such profile"));
+}
+
+#define SEARCH(what)                                                                               \
+  "<e:Envelope><e:Header><a:MessageID>uuid:7</a:MessageID></e:Header><e:Body>" what                \
+  "</e:Body></e:Envelope>"
+
+static int finds_us(const char *xml) {
+  struct strbuf b = { 0 };
+  int found = answer_search(xml, &b);
+  reply_text[0] = 0;
+  if (found) {
+    snprintf(reply_text, sizeof reply_text, "%s", b.data);
+    CHECK(is_well_formed(reply_text) && contains("<a:RelatesTo>uuid:7</a:RelatesTo>"));
+  }
+  free(b.data);
+  return found;
+}
+
+static void test_onvif_search(void) {
+  strcpy(cfg.name, "Front door");
+  CHECK(finds_us(SEARCH("<d:Probe/>")));
+  CHECK(contains("/name/Front%20door") && contains("<d:ProbeMatches>"));
+  CHECK(finds_us(SEARCH("<Probe><Types>dp0:NetworkVideoTransmitter</Types><Scopes>"
+                        "onvif://www.onvif.org/Profile/Streaming</Scopes></Probe>")));
+  CHECK(finds_us(SEARCH("<Probe><Scopes>onvif://www.onvif.org/profile/</Scopes></Probe>")));
+  CHECK(!finds_us(SEARCH("<Probe><Types>dp0:Printer</Types></Probe>")));
+  CHECK(!finds_us(SEARCH("<Probe><Scopes>onvif://www.onvif.org/Prof</Scopes></Probe>")));
+  CHECK(!finds_us(SEARCH("<Probe><Scopes>onvif://www.onvif.org/Profile/G</Scopes></Probe>")));
+  CHECK(!finds_us(SEARCH("<d:Hello/>")));
+  CHECK(!finds_us("<Envelope><Body><Probe/></Body></Envelope>")); /* no MessageID */
+
+  char id[46], resolve[300];
+  make_id(id);
+  CHECK(strlen(id) == 45);
+  snprintf(resolve, sizeof resolve, SEARCH("<Resolve><a:Address>%s</a:Address></Resolve>"), id);
+  CHECK(finds_us(resolve) && contains("<d:ResolveMatches>"));
+  CHECK(!finds_us(SEARCH("<Resolve><a:Address>urn:uuid:other</a:Address></Resolve>")));
+}
+
+static void test_onvif_broken_requests(void) {
+  static const char *const whole[] = {
+    SEARCH("<Probe><Types>a:Device</Types><Scopes>onvif://www.onvif.org/name</Scopes></Probe>"),
+    SEARCH("<Resolve><a:Address>urn:uuid:1</a:Address></Resolve>"),
+    SEARCH("<GetStreamUri><ProfileToken>main</ProfileToken></GetStreamUri>"),
+  };
+  static const char special[] = "<>:/ \n&";
+  struct conn c = { .fd = -1 };
+  srand(2);
+  int rounds = 0;
+  for (; rounds < 30000; rounds++) {
+    const char *from = whole[rounds % 3];
+    int len = rand() % 2 ? strlen(from) : rand() % (strlen(from) + 1);
+    char *copy = malloc(len + 1); /* its own size, as above */
+    memcpy(copy, from, len);
+    copy[len] = 0;
+    for (int changes = rand() % 6; changes && len; changes--)
+      copy[rand() % len] = rand() % 3 ? special[rand() % 7] : rand();
+    struct strbuf b = { 0 };
+    answer_search(copy, &b);
+    free(b.data);
+    onvif_request(&c, "media", copy, 1);
+    free(copy);
+  }
+  CHECK(rounds == 30000);
+}
+
 int main(void) {
   test_md5();
   test_base64();
@@ -434,6 +588,9 @@ int main(void) {
   test_mdns_answers();
   test_mdns_conflicts();
   test_mdns_broken_packets();
+  test_onvif_answers();
+  test_onvif_search();
+  test_onvif_broken_requests();
   printf("%d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

@@ -26,7 +26,7 @@ build/fangd: $(SRC) $(wildcard src/*.h) build/web.c
 	$(STRIP) $@
 	@ls -l $@; file $@
 inside-test: build/web.c
-	$(CC) $(CFLAGS) -Isrc -o build/test test/test.c src/util.c src/md5.c src/config.c src/h264.c src/mp4.c src/auth.c src/hub.c -lpthread
+	$(CC) $(CFLAGS) -Isrc -o build/test test/test.c src/util.c src/md5.c src/config.c src/h264.c src/mp4.c src/auth.c src/hub.c src/lan.c -lpthread
 	qemu-arm-static build/test
 clean:
 	rm -rf build dist

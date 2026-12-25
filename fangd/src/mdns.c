@@ -9,15 +9,10 @@
 #include "conn.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <net/if.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
-#define INTERFACE         "wlan0"
 #define MDNS_PORT         5353
 #define MDNS_GROUP        "224.0.0.251"
 #define RECORD_TTL        120  /* seconds that others may remember an answer */
@@ -81,8 +76,7 @@ enum { SERVICE_HTTP, SERVICE_RTSP };
 
 static struct service services[2] = { { .text = "path=/" }, { .text = "path=/main" } };
 static struct name host, all_types;
-static struct in_addr address; /* 0 while there is none */
-static struct in_addr netmask;
+static struct in_addr known_address; /* for which we claimed the name */
 static char name_in_settings[sizeof cfg.name];
 static int name_number = 1; /* 2 for xiaofang-2 */
 static char host_text[64];  /* for people: xiaofang.local */
@@ -246,7 +240,7 @@ static void put_header(struct packet *p, int id, int flags, int questions, int a
 static void put_content(struct packet *p, enum record r) {
   switch (type_of(r)) {
   case TYPE_A:
-    put_bytes(p, &address, 4);
+    put_bytes(p, &lan.address, 4);
     break;
   case TYPE_NSEC: /* "the only type here is A": block 0, 1 byte of bits, bit 1 */
     put_name(p, &host);
@@ -517,41 +511,10 @@ static void announce(u32 ttl) { /* 0: "forget these" */
 int mdns_open(int http_port, int rtsp_port) {
   services[SERVICE_HTTP].port = http_port;
   services[SERVICE_RTSP].port = rtsp_port;
-  mdns_fd = socket(AF_INET, SOCK_DGRAM, 0);
+  mdns_fd = lan_open(MDNS_PORT, 255);
   if (mdns_fd < 0)
-    return -1;
-  int on = 1, off = 0, hops = 255;
-  fcntl(mdns_fd, F_SETFD, FD_CLOEXEC);
-  fcntl(mdns_fd, F_SETFL, O_NONBLOCK);
-  setsockopt(mdns_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-  setsockopt(mdns_fd, IPPROTO_IP, IP_MULTICAST_LOOP, &off, sizeof off);
-  setsockopt(mdns_fd, IPPROTO_IP, IP_MULTICAST_TTL, &hops, sizeof hops);
-  setsockopt(mdns_fd, IPPROTO_IP, IP_TTL, &hops, sizeof hops);
-  struct sockaddr_in any = { .sin_family = AF_INET, .sin_port = htons(MDNS_PORT) };
-  if (bind(mdns_fd, (struct sockaddr *)&any, sizeof any)) {
     log_msg("mdns: port %d: %s, so there is no .local name", MDNS_PORT, strerror(errno));
-    close(mdns_fd);
-    mdns_fd = -1;
-  }
   return mdns_fd;
-}
-
-static void join_group(void) {
-  struct ip_mreqn group = { .imr_ifindex = if_nametoindex(INTERFACE) };
-  group.imr_multiaddr.s_addr = inet_addr(MDNS_GROUP);
-  setsockopt(mdns_fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &group, sizeof group);
-  if (setsockopt(mdns_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group, sizeof group) ||
-      setsockopt(mdns_fd, IPPROTO_IP, IP_MULTICAST_IF, &group, sizeof group))
-    log_msg("mdns: cannot join the group: %s", strerror(errno));
-}
-
-static struct in_addr interface_setting(unsigned long request) { /* 0 if there is none */
-  struct ifreq r;
-  memset(&r, 0, sizeof r);
-  strcpy(r.ifr_name, INTERFACE);
-  if (ioctl(mdns_fd, request, &r))
-    return (struct in_addr){ 0 };
-  return ((struct sockaddr_in *)&r.ifr_addr)->sin_addr;
 }
 
 /* ---- claiming the name ---- */
@@ -609,7 +572,7 @@ static int is_conflict(struct foreign_record *f) {
     if (f->type == TYPE_AAAA)
       return 1; /* we have no such address, so it is another device */
     return f->type == TYPE_A && f->content.pos + 4 == f->content.len &&
-           memcmp(f->content.data + f->content.pos, &address, 4) != 0;
+           memcmp(f->content.data + f->content.pos, &lan.address, 4) != 0;
   }
   for (int i = 0; i < 2; i++) {
     if (f->type != TYPE_SRV || !same_name(&f->owner, &services[i].instance))
@@ -652,7 +615,7 @@ static int loses_against(const u8 *data, int len) {
   int count = h.answers + h.authorities;
   while (count-- > 0 && get_record(&r, &f))
     if (f.type == TYPE_A && same_name(&f.owner, &host) && f.content.pos + 4 == f.content.len)
-      return memcmp(f.content.data + f.content.pos, &address, 4) > 0;
+      return memcmp(f.content.data + f.content.pos, &lan.address, 4) > 0;
   return 0;
 }
 
@@ -706,9 +669,7 @@ void mdns_receive(void) {
         recvfrom(mdns_fd, data, sizeof data, MSG_DONTWAIT, (struct sockaddr *)&from, &from_len);
     if (len < 0)
       return;
-    /* Local network only: nobody outside may ask, or use us to flood others with answers. */
-    int is_local = !((from.sin_addr.s_addr ^ address.s_addr) & netmask.s_addr);
-    if (len < 12 || !address.s_addr || !is_local || from.sin_addr.s_addr == address.s_addr)
+    if (len < 12 || !lan_is_neighbor(from.sin_addr))
       continue;
     if (!(data[2] & FLAG_RESPONSE >> 8))
       handle_query(data, len, &from);
@@ -720,7 +681,7 @@ void mdns_receive(void) {
 static void follow_settings(void) { /* after a new camera name */
   if (!strcmp(name_in_settings, cfg.name))
     return;
-  if (address.s_addr && step >= ANNOUNCE_1)
+  if (lan.address.s_addr && step >= ANNOUNCE_1)
     announce(0);
   strcpy(name_in_settings, cfg.name);
   name_number = 1;
@@ -728,15 +689,13 @@ static void follow_settings(void) { /* after a new camera name */
   start_probing(short_random_delay());
 }
 
-static void follow_address(void) { /* DHCP may take a while, or give another one later */
-  struct in_addr now = interface_setting(SIOCGIFADDR);
-  if (now.s_addr == address.s_addr)
+static void follow_address(void) {
+  if (known_address.s_addr == lan.address.s_addr)
     return;
-  address = now;
-  netmask = interface_setting(SIOCGIFNETMASK);
-  if (!address.s_addr)
+  known_address = lan.address;
+  if (!known_address.s_addr)
     return;
-  join_group();
+  lan_join(mdns_fd, MDNS_GROUP);
   start_probing(short_random_delay());
 }
 
@@ -748,7 +707,7 @@ void mdns_every_second(void) {
 }
 
 void mdns_run(u64 now) {
-  if (mdns_fd < 0 || !address.s_addr || step == NAME_IS_OURS || now < next_step_at)
+  if (mdns_fd < 0 || !lan.address.s_addr || step == NAME_IS_OURS || now < next_step_at)
     return;
   if (step <= PROBE_3) {
     send_probe();
@@ -765,5 +724,5 @@ void mdns_run(u64 now) {
 }
 
 const char *mdns_host_name(void) {
-  return mdns_fd >= 0 && address.s_addr && step >= ANNOUNCE_1 ? host_text : "";
+  return mdns_fd >= 0 && lan.address.s_addr && step >= ANNOUNCE_1 ? host_text : "";
 }

@@ -46,6 +46,17 @@ Runs from a microSD card. Needs no Xiaomi app or account, and writes nothing to 
 
 The password applies to all of them.
 
+## Home Assistant
+
+1. Open **Settings → Devices & services → Add integration** and choose **ONVIF**.
+2. Leave **Search automatically** on. After about 10 seconds, choose `xiaofang` (or the name you gave the camera).
+3. Type in the user name and password from the **System** page. Leave both empty if you have not set a password.
+
+- **The camera is not in the list:** choose the manual entry, with the camera's address and port 80. The search only works if Home Assistant is in the same network as the camera.
+- **It was added, but there is no picture:** the password is wrong. Home Assistant does not notice that while adding. Delete the entry and add it again.
+- **The smaller stream** is there too, but switched off: look under the device's disabled entities.
+- The buttons **Reboot** and **Set System Date and Time** do nothing on this camera.
+
 ## If something is wrong
 
 - **`status.txt` never appears on the card:** the camera did not run the card. Check that `snx_autorun.sh` is in the top folder and the card is FAT32. Otherwise the firmware is probably too new. [xiaofang-free describes a downgrade](https://github.com/erisfernandes/xiaofang-free/blob/main/INSTALL.md#downgrade-the-firmware-to-303056). Not tested by this project, and a power cut during it can break the camera for good.

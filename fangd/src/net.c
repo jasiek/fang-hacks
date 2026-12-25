@@ -177,7 +177,9 @@ static void every_second(u64 now) {
   if (++seconds % 60 == 0)
     timezone_apply(); /* daylight saving time may have begun or ended */
   status_every_second(now);
+  lan_update();
   mdns_every_second();
+  onvif_every_second();
 
   u32 heartbeat = video_heartbeat;
   if (heartbeat && (int)((u32)now - heartbeat) > SENSOR_SILENCE_MS)
@@ -206,8 +208,8 @@ static int events_wanted(const struct conn *c) {
 }
 
 /* Waits for something to do, at most half a second, and reads all input. */
-static void wait_and_read(int frames_fd, int mdns_fd) {
-  enum { FRAMES, HTTP, RTSP, RTP, RTCP, MDNS, FIRST_CLIENT };
+static void wait_and_read(int frames_fd, int mdns_fd, int onvif_fd) {
+  enum { FRAMES, HTTP, RTSP, RTP, RTCP, MDNS, ONVIF, FIRST_CLIENT };
   struct pollfd fds[FIRST_CLIENT + MAX_CONNECTIONS] = {
     [FRAMES] = { frames_fd, POLLIN, 0 },
     [HTTP] = { http_fd, POLLIN, 0 },
@@ -215,6 +217,7 @@ static void wait_and_read(int frames_fd, int mdns_fd) {
     [RTP] = { rtp_fd, POLLIN | (udp_blocked ? POLLOUT : 0), 0 },
     [RTCP] = { rtcp_fd, POLLIN, 0 },
     [MDNS] = { mdns_fd, POLLIN, 0 },
+    [ONVIF] = { onvif_fd, POLLIN, 0 },
   };
   for (int i = 0; i < MAX_CONNECTIONS; i++) {
     const struct conn *c = connections[i];
@@ -234,6 +237,8 @@ static void wait_and_read(int frames_fd, int mdns_fd) {
     discard_packets(rtcp_fd);
   if (fds[MDNS].revents)
     mdns_receive();
+  if (fds[ONVIF].revents)
+    onvif_receive();
   for (int i = 0; i < MAX_CONNECTIONS; i++)
     if (fds[FIRST_CLIENT + i].revents & (POLLIN | POLLERR | POLLHUP) && conn_read(connections[i]))
       conn_close(i);
@@ -257,6 +262,7 @@ void net_run(void) {
   open_rtsp();
   open_udp();
   int mdns_fd = mdns_open(http_port, cfg.rtsp_port);
+  int onvif_fd = onvif_open(http_port);
   video_start();
   audio_start();
   log_msg("fangd %s: web on port %d, rtsp on port %d%s", VERSION, http_port, cfg.rtsp_port,
@@ -264,7 +270,7 @@ void net_run(void) {
 
   u64 last_second = 0;
   for (;;) {
-    wait_and_read(frames_fd, mdns_fd);
+    wait_and_read(frames_fd, mdns_fd, onvif_fd);
     u64 now = now_ms();
     *net_heartbeat = (u32)now;
     send_to_all();

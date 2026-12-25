@@ -349,7 +349,17 @@ void http_request(struct conn *c, const char *request, char *body) {
   if (find_header(request, "Connection", value, sizeof value) && !strcasecmp(value, "close"))
     c->closing = 1;
 
-  if (!auth_ok(find_header(request, "Authorization", value, sizeof value), method, target)) {
+  int logged_in =
+      auth_ok(find_header(request, "Authorization", value, sizeof value), method, target);
+  if (is_post && !strcmp(target, "/onvif/device_service")) { /* these have a login of their own */
+    onvif_request(c, "device", body, logged_in);
+    return;
+  }
+  if (is_post && !strcmp(target, "/onvif/media_service")) {
+    onvif_request(c, "media", body, logged_in);
+    return;
+  }
+  if (!logged_in) {
     reply_login_required(c);
     return;
   }
