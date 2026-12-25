@@ -144,6 +144,7 @@ void status_json(struct strbuf *b) {
 
   strbuf_printf(b, "{\"version\":\"%s\",\"name\":", VERSION);
   strbuf_json(b, cfg.name);
+  strbuf_printf(b, ",\"host\":\"%s\"", mdns_host_name());
   strbuf_printf(b, ",\"time\":\"%s\",\"uptime\":%u,\"auth\":%d,\"user\":", time_text,
                 (u32)(now_ms() / 1000), config_has_password());
   strbuf_json(b, cfg.user);

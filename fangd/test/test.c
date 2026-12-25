@@ -1,5 +1,5 @@
 /* Unit tests for everything that does not need the camera. */
-#include "fangd.h"
+#include "../src/mdns.c" /* the file itself: most of what is tested here is static */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -244,6 +244,179 @@ static void test_mp4(struct h264_params *params) {
   CHECK(!memcmp(header + MP4_FRAGMENT_HEADER_LEN - 4, "mdat", 4));
 }
 
+/* ---- mdns.c ---- */
+
+#define NAME_XIAOFANG "\x08xiaofang\x05local\0"
+
+static void mdns_start(const char *name, int number) {
+  strcpy(name_in_settings, name);
+  name_number = number;
+  address.s_addr = inet_addr("192.168.1.50");
+  services[SERVICE_HTTP].port = 80;
+  services[SERVICE_RTSP].port = 554;
+  make_names();
+  step = NAME_IS_OURS;
+  conflicts = 0;
+}
+
+static void test_mdns_names(void) {
+  mdns_start("xiaofang", 1);
+  CHECK(is(host_text, "xiaofang.local"));
+  CHECK(host.len == 16 && !memcmp(host.bytes, NAME_XIAOFANG, 16));
+  mdns_start("xiaofang", 2);
+  CHECK(is(host_text, "xiaofang-2.local"));
+  CHECK(!memcmp(services[SERVICE_HTTP].instance.bytes, "\x0cxiaofang (2)\x05_http", 19));
+  mdns_start("  Front Door, N.1! ", 1);
+  CHECK(is(host_text, "front-door-n-1.local"));
+  mdns_start("", 1);
+  CHECK(is(host_text, "xiaofang.local"));
+  mdns_start("\xc5\x82\xc4\x85", 1); /* nothing that a host name may contain */
+  CHECK(is(host_text, "xiaofang.local"));
+}
+
+static void ask(struct packet *p, const struct name *name, int type, int class) {
+  put_header(p, 7, 0, 1, 0, 0, 0);
+  put_name(p, name);
+  put_u16(p, type);
+  put_u16(p, class);
+}
+
+static u32 answers_to(const struct packet *p) {
+  return read_questions(p->data, p->len).answers;
+}
+
+static void test_mdns_questions(void) {
+  struct packet p;
+  struct name other;
+  mdns_start("xiaofang", 1);
+  ask(&p, &host, TYPE_A, CLASS_IN);
+  CHECK(answers_to(&p) == BIT(HOST_A) && !read_questions(p.data, p.len).alone);
+  p.data[13] = 'X'; /* capital letters mean the same */
+  CHECK(answers_to(&p) == BIT(HOST_A));
+  ask(&p, &host, TYPE_A, CLASS_IN | CLASS_TOP_BIT);
+  CHECK(answers_to(&p) == BIT(HOST_A) && read_questions(p.data, p.len).alone);
+  ask(&p, &host, TYPE_AAAA, CLASS_IN);
+  CHECK(answers_to(&p) == BIT(HOST_NSEC));
+  ask(&p, &host, TYPE_ANY, CLASS_IN);
+  CHECK(answers_to(&p) == (BIT(HOST_A) | BIT(HOST_NSEC)));
+  ask(&p, &all_types, TYPE_PTR, CLASS_IN);
+  CHECK(answers_to(&p) == (BIT(HTTP_TYPE) | BIT(RTSP_TYPE)));
+  ask(&p, &services[SERVICE_RTSP].instance, TYPE_SRV, CLASS_IN);
+  CHECK(answers_to(&p) == BIT(RTSP_SRV));
+  make_name(&other, "someone", "local");
+  ask(&p, &other, TYPE_ANY, CLASS_IN);
+  CHECK(answers_to(&p) == 0);
+
+  /* whoever knows the answer already gets none */
+  ask(&p, &services[SERVICE_HTTP].type, TYPE_PTR, CLASS_IN);
+  CHECK(answers_to(&p) == BIT(HTTP_PTR));
+  p.data[7] = 1;
+  put_record(&p, HTTP_PTR, RECORD_TTL, CLASS_IN);
+  CHECK(answers_to(&p) == 0);
+}
+
+static void test_mdns_answers(void) {
+  struct packet p;
+  mdns_start("a name of exactly 31 characters", 99); /* the longest there can be */
+  build_answer(&p, ALL_RECORDS, RECORD_TTL);
+  CHECK(!p.too_long && p.len < 1472);
+  struct reader r = { .data = p.data, .len = p.len };
+  struct header h = get_header(&r);
+  struct foreign_record f;
+  int count = 0;
+  while (count < h.answers + h.additionals && get_record(&r, &f))
+    count++;
+  CHECK(h.flags == FLAGS_ANSWER && count == NUM_RECORDS && r.pos == p.len);
+
+  mdns_start("xiaofang", 1);
+  build_answer(&p, BIT(HTTP_PTR), RECORD_TTL);
+  CHECK(p.data[7] == 1 && p.data[11] == 4); /* with it: SRV, TXT, A, NSEC */
+
+  struct packet query;
+  ask(&query, &host, TYPE_A, CLASS_IN);
+  struct question_result q = read_questions(query.data, query.len);
+  build_answer_for_old_client(&p, &q, query.data);
+  static const u8 record[] = { 0, TYPE_A, 0,   CLASS_IN, 0, 0, 0, OLD_CLIENT_TTL,
+                               0, 4,      192, 168,      1, 50 };
+  CHECK(p.data[1] == 7 && p.data[5] == 1 && p.data[7] == 1);
+  CHECK(!memcmp(p.data + 12, query.data + 12, query.len - 12));
+  CHECK(!memcmp(p.data + p.len - sizeof record, record, sizeof record));
+}
+
+/* The packet that a device at this address sends when it has (or, as a probe, wants) our name. */
+static void other_device(struct packet *p, const char *its_address, int is_probe) {
+  struct in_addr ours = address;
+  address.s_addr = inet_addr(its_address);
+  put_header(p, 0, is_probe ? 0 : FLAGS_ANSWER, 0, is_probe ? 0 : 1, is_probe ? 1 : 0, 0);
+  put_record(p, HOST_A, RECORD_TTL, CLASS_IN);
+  address = ours;
+}
+
+static void test_mdns_conflicts(void) {
+  struct packet p;
+  mdns_start("xiaofang", 1);
+  other_device(&p, "192.168.1.50", 0); /* our own words, repeated by somebody */
+  handle_response(p.data, p.len);
+  CHECK(step == NAME_IS_OURS);
+
+  other_device(&p, "192.168.1.60", 0);
+  handle_response(p.data, p.len);
+  CHECK(step == PROBE_1 && is(host_text, "xiaofang.local")); /* first ask again */
+  handle_response(p.data, p.len);
+  CHECK(step == PROBE_1 && is(host_text, "xiaofang-2.local"));
+  step = NAME_IS_OURS;
+  handle_response(p.data, p.len); /* the old name does not concern us any more */
+  CHECK(step == NAME_IS_OURS);
+
+  mdns_start("xiaofang", 1);
+  other_device(&p, "192.168.1.60", 1);
+  CHECK(loses_against(p.data, p.len));
+  other_device(&p, "192.168.1.40", 1);
+  CHECK(!loses_against(p.data, p.len));
+}
+
+static void read_everything(const u8 *data, int len) {
+  struct sockaddr_in from = { .sin_family = AF_INET };
+  read_questions(data, len);
+  loses_against(data, len);
+  mdns_start("xiaofang", 1);
+  handle_response(data, len);
+  mdns_start("xiaofang", 1);
+  handle_query(data, len, &from);
+}
+
+static void test_mdns_broken_packets(void) {
+  static const u8 circle[] = { 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 12, 0, 1, 0, 1 };
+  struct reader r = { .data = circle, .len = sizeof circle, .pos = 12 };
+  struct name name;
+  get_name(&r, &name);
+  CHECK(r.failed && name.len == 0);
+
+  /* each one in a buffer of its own size, so a memory checker would see reading too far */
+  struct packet p[3];
+  mdns_start("xiaofang", 1);
+  build_answer(&p[0], ALL_RECORDS, RECORD_TTL);
+  other_device(&p[1], "192.168.1.60", 1);
+  ask(&p[2], &services[SERVICE_HTTP].type, TYPE_PTR, CLASS_IN);
+  p[2].data[7] = 1;
+  put_record(&p[2], HTTP_PTR, RECORD_TTL, CLASS_IN);
+  log_path = "/dev/null";
+  srand(1);
+  int rounds = 0;
+  for (; rounds < 30000; rounds++) {
+    const struct packet *whole = &p[rounds % 3];
+    int len = rand() % 2 ? whole->len : rand() % (whole->len + 1);
+    u8 *copy = malloc(len ? len : 1);
+    memcpy(copy, whole->data, len);
+    for (int changes = rand() % 6; changes && len; changes--)
+      copy[rand() % len] = rand() % 3 ? rand() : 0xc0;
+    read_everything(copy, len);
+    free(copy);
+  }
+  log_path = 0;
+  CHECK(rounds == 30000); /* still alive */
+}
+
 int main(void) {
   test_md5();
   test_base64();
@@ -256,6 +429,11 @@ int main(void) {
   struct h264_params params = { 0 };
   test_split(&params);
   test_mp4(&params);
+  test_mdns_names();
+  test_mdns_questions();
+  test_mdns_answers();
+  test_mdns_conflicts();
+  test_mdns_broken_packets();
   printf("%d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

@@ -31,8 +31,9 @@ Runs from a microSD card. Needs no Xiaomi app or account, and writes nothing to 
    | Blue, steady | Ready |
    | Orange, steady after blinking | No Wi-Fi: `status.txt` on the card says why |
 
-6. **Find the address.** Look for the camera in your router's device list. Or unplug the camera and read `status.txt` on the card.
-7. **Open `http://ADDRESS/`** and set a password under **System**. Until then, anyone on your network can watch.
+6. **Open `http://xiaofang.local/`**. If your device does not find that name, look for the camera's address in your router's device list,
+   or unplug the camera and read `status.txt` on the card. Then open `http://ADDRESS/`.
+7. **Set a password** under **System**. Until then, anyone on your network can watch.
 
 ## Use
 

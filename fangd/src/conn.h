@@ -111,6 +111,14 @@ void status_count_frame(const struct frame *f);
 void status_every_second(u64 now);
 void status_json(struct strbuf *b);
 
+/* ---- mdns.c: the name xiaofang.local ---- */
+
+int mdns_open(int http_port, int rtsp_port); /* returns the socket, or -1 */
+void mdns_receive(void);
+void mdns_run(u64 now); /* on every turn of the loop */
+void mdns_every_second(void);
+const char *mdns_host_name(void); /* "" while there is none */
+
 /* ---- net.c ---- */
 
 extern int udp_port;         /* of rtp_fd */
